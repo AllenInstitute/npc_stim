@@ -2292,8 +2292,14 @@ def get_frame_display_times(
             i = -1
             for n in range(vsyncs_per_flip):
                 i += 1
-                if long_idx is not None and i - 1 in long_idx:
-                    i += int(long_refreshes[long_idx.index(i - 1)])
+                # frame n comes after the dropped refreshes of the frame before it (vsync
+                # interval n - 1). npc_stim <= 0.1.35 tested `i - 1` (the refresh counter), which
+                # is ahead of the frame number after the first dropped refresh: with two held
+                # frames in a group, the second hold was applied a frame early, and the frame
+                # after the first hold was put that many refreshes late (847958_2026-04-13 task
+                # frame 124052: 2 refreshes late)
+                if long_idx is not None and n - 1 in long_idx:
+                    i += int(long_refreshes[long_idx.index(n - 1)])
                 t = evenly_spaced_times[i]
                 new_times.append(t)
                 # if the last interval is a long one nothing happens: inserting the next flip will

@@ -369,3 +369,27 @@ def test_box3_frame_held_for_3_refreshes_next_frame_not_early() -> None:
         vsync_rising_times=rising,
     )
     assert np.allclose(times[:15], display, atol=1e-4), np.round((times[:15] - display) / R, 2)
+
+
+def test_box3_two_held_frames_in_one_group() -> None:
+    """Box-3 group with frame 0 held for 2 refreshes and frame 2 held for 3 (847958_2026-04-13
+    task frames 124050-124052). npc_stim <= 0.1.35 checked the refresh counter instead of the
+    frame number when applying the holds, and put frame 2 two refreshes late."""
+    R = npc_stim.display_times.FRAME_INTERVAL
+    lag = npc_stim.display_times.AVERAGE_VSYNC_TO_DIODE_FLIP_TIME
+    # frames 0..8, groups of 3: frame 3 (group 1, frame 0) held 2, frame 5 (group 1, frame 2) held 3
+    slots = np.array([0, 1, 2, 3, 5, 6, 9, 10, 11, 12, 13, 14, 15, 16, 17])
+    display = 1 + slots * R
+    falling = display - lag
+    rising = falling - 0.0155
+    toggles = np.append(display[::3], display[-1] + R)
+    times = npc_stim.display_times.get_frame_display_times(
+        vsync_times=falling,
+        on_flip_times=toggles[0::2],
+        off_flip_times=toggles[1::2],
+        vsyncs_per_flip=3,
+        vsync_rising_times=rising,
+    )
+    assert np.allclose(times[: len(display)], display, atol=1e-4), np.round(
+        (times[: len(display)] - display) / R, 2
+    )
