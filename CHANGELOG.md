@@ -8,9 +8,13 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 <!-- insertion marker -->
 ## Unreleased
 
-<small>[Compare with latest](https://github.com/AllenInstitute/npc_stim/compare/v0.1.35...HEAD)</small>
+<small>[Compare with latest](https://github.com/AllenInstitute/npc_stim/compare/v0.1.36...HEAD)</small>
 
 <!-- insertion marker -->
+## [v0.1.36](https://github.com/AllenInstitute/npc_stim/releases/tag/v0.1.36) - 2026-12-01
+
+<small>[Compare with v0.1.35](https://github.com/AllenInstitute/npc_stim/compare/v0.1.35...v0.1.36)</small>
+
 ## [v0.1.35](https://github.com/AllenInstitute/npc_stim/releases/tag/v0.1.35) - 2026-11-26
 
 <small>[Compare with v0.1.34](https://github.com/AllenInstitute/npc_stim/compare/v0.1.34...v0.1.35)</small>
