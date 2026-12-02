@@ -2377,13 +2377,40 @@ def get_frame_display_times(
                     f"More missing frames ({n_missing}) than vsyncs per flip ({vsyncs_per_flip}) - indicates that this is something different to the last flip being missed"
                 )
             display_times.extend(
-                flips[-1] + np.arange(0, n_missing * FRAME_INTERVAL, FRAME_INTERVAL)
+                get_trailing_frame_times(flips[-1], vsync_times[-n_missing:])
             )
 
     assert not np.any(np.isnan(display_times))
     assert np.all(np.diff(display_times) > 0)
 
     return np.array(display_times)
+
+
+def get_trailing_frame_times(
+    last_flip: float, vsync_times: npt.ArrayLike
+) -> npt.NDArray[np.float64]:
+    """Display times of the frames after the last diode flip of a box-N block (no closing flip):
+    the first frame is the one displayed at `last_flip`; each later frame is placed the whole
+    number of refreshes after it that its vsync falling edge is after the first frame's (at least
+    one refresh after the frame before).
+
+    npc_stim <= 0.1.37 placed them one refresh apart, ignoring dropped refreshes: a hold in the
+    last group put the frames after it a refresh early (836629_2026-04-30, 859583_2026-05-15 task
+    frames 215998-215999, the last 2 of 216000).
+
+    >>> R = FRAME_INTERVAL
+    >>> v = 10 + np.array([0, 2, 3]) * R  # first frame held for 2 refreshes
+    >>> np.round((get_trailing_frame_times(20.0, v) - 20.0) / R, 6).tolist()
+    [0.0, 2.0, 3.0]
+    >>> v = 10 + np.array([0, 1.28, 2.0]) * R  # late falling edge then catch-up: no dropped refresh
+    >>> np.round((get_trailing_frame_times(20.0, v) - 20.0) / R, 6).tolist()
+    [0.0, 1.0, 2.0]
+    """
+    v = np.asarray(vsync_times, dtype=float)
+    slots = np.round((v - v[0]) / FRAME_INTERVAL).astype(int)
+    for k in range(1, len(slots)):
+        slots[k] = max(slots[k], slots[k - 1] + 1)
+    return last_flip + slots * FRAME_INTERVAL
 
 
 def is_part_of_normal_pair(

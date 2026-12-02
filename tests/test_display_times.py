@@ -418,3 +418,24 @@ def test_box3_short_pulse_late_return_not_bumped() -> None:
     assert np.allclose(times[: len(display)], display, atol=1e-4), np.round(
         (times[: len(display)] - display) / R, 2
     )
+
+
+def test_box3_hold_in_last_group() -> None:
+    """Box-3 block ending without a closing diode flip, with a hold in the last group
+    (836629_2026-04-30 task frames 215997-215999): the trailing frames follow their vsyncs, not
+    one refresh apart from the last flip."""
+    R = npc_stim.display_times.FRAME_INTERVAL
+    lag = npc_stim.display_times.AVERAGE_VSYNC_TO_DIODE_FLIP_TIME
+    slots = np.array([*range(16), 17, 18])  # frame 15 held for 2 refreshes
+    display = 1 + slots * R
+    falling = display - lag
+    rising = falling - 0.0015
+    toggles = display[::3]  # last group (frames 15-17) has no closing flip
+    times = npc_stim.display_times.get_frame_display_times(
+        vsync_times=falling,
+        on_flip_times=toggles[0::2],
+        off_flip_times=toggles[1::2],
+        vsyncs_per_flip=3,
+        vsync_rising_times=rising,
+    )
+    assert np.allclose(times, display, atol=1e-4), np.round((times - display) / R, 2)
