@@ -2271,17 +2271,22 @@ def get_frame_display_times(
         # unmeasured late-return frames at the earliest refresh after their rising edge
         n_groups = min(len(flips), len(vsync_times) // vsyncs_per_flip)
         group_starts = np.arange(n_groups) * vsyncs_per_flip
-        measured_latency = (
-            flips[:n_groups] - (vsync_times[group_starts] - AVERAGE_VSYNC_TO_DIODE_FLIP_TIME)
+        measured_latency = flips[:n_groups] - (
+            vsync_times[group_starts] - AVERAGE_VSYNC_TO_DIODE_FLIP_TIME
         )
-        if vsync_rising_times is not None and len(vsync_rising_times) >= len(vsync_times):
+        if vsync_rising_times is not None and len(vsync_rising_times) >= len(
+            vsync_times
+        ):
             normal = (
-                vsync_times[group_starts] - AVERAGE_VSYNC_TO_DIODE_FLIP_TIME
+                vsync_times[group_starts]
+                - AVERAGE_VSYNC_TO_DIODE_FLIP_TIME
                 - vsync_rising_times[group_starts]
             ) <= HELD_FRAME_MAX_PULSE * FRAME_INTERVAL
             measured_latency = measured_latency[normal]
         diode_latency = (
-            float(np.median(measured_latency)) if len(measured_latency) else AVERAGE_VSYNC_TO_DIODE_FLIP_TIME
+            float(np.median(measured_latency))
+            if len(measured_latency)
+            else AVERAGE_VSYNC_TO_DIODE_FLIP_TIME
         )
         for idx, (flip, n_refreshes) in enumerate(
             zip(flips[:-1], n_refreshes_per_interval)
@@ -2408,16 +2413,25 @@ def get_frame_display_times(
                     )
                 else:
                     lower_bound = np.full(vsyncs_per_flip, -np.inf)
-                targets = vsync_times[frames].copy()  # already shifted by the average latency
+                targets = vsync_times[
+                    frames
+                ].copy()  # already shifted by the average latency
                 late_return = np.zeros(vsyncs_per_flip, dtype=bool)
                 if vsync_rising_times is not None and np.all(np.isfinite(lower_bound)):
                     # unmeasured frames (n >= 1) whose flip() may have returned a refresh or
                     # more late: see `UNMEASURED_LONG_PULSE`, `OFF_GRID_RETURN_SEC`
                     k = np.arange(idx * vsyncs_per_flip, (idx + 1) * vsyncs_per_flip)
-                    pulse = vsync_times[k] - AVERAGE_VSYNC_TO_DIODE_FLIP_TIME - vsync_rising_times[k]
+                    pulse = (
+                        vsync_times[k]
+                        - AVERAGE_VSYNC_TO_DIODE_FLIP_TIME
+                        - vsync_rising_times[k]
+                    )
                     interval = vsync_times[k] - vsync_times[np.maximum(k - 1, 0)]
                     off_grid = (
-                        np.abs(interval - np.round(interval / FRAME_INTERVAL) * FRAME_INTERVAL)
+                        np.abs(
+                            interval
+                            - np.round(interval / FRAME_INTERVAL) * FRAME_INTERVAL
+                        )
                         >= OFF_GRID_RETURN_SEC
                     )
                     long_pulse = pulse > UNMEASURED_LONG_PULSE * FRAME_INTERVAL
@@ -2426,12 +2440,16 @@ def get_frame_display_times(
                     # on screen at the first vertical blank after its rising edge: diode time >=
                     # rising edge + the block's latency after a vertical blank
                     earliest = vsync_rising_times[k] + diode_latency
-                    lower_bound = np.where(late_return, np.maximum(lower_bound, earliest), lower_bound)
+                    lower_bound = np.where(
+                        late_return, np.maximum(lower_bound, earliest), lower_bound
+                    )
                     targets[late_return] = earliest[late_return]
                     if ambiguous_frames is not None:
                         ambiguous_frames.extend(k[long_pulse & ~off_grid].tolist())
-                if long_idx is None or late_return.any() or np.any(
-                    np.array(new_times)[1:] < lower_bound[1:]
+                if (
+                    long_idx is None
+                    or late_return.any()
+                    or np.any(np.array(new_times)[1:] < lower_bound[1:])
                 ):
                     # placement from vsync falling-edge intervals put a frame before its frame
                     # signal went high: the falling edges are late (frame displayed on time), so
