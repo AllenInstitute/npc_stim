@@ -439,3 +439,44 @@ def test_box3_hold_in_last_group() -> None:
         vsync_rising_times=rising,
     )
     assert np.allclose(times, display, atol=1e-4), np.round((times - display) / R, 2)
+
+
+def _box3_late_return_case(off_grid_sec: float):
+    """Frames 0..17 in box-3 groups; frame 4 (unmeasured) shown on time and held for 2 refreshes,
+    but its flip() returned a refresh + `off_grid_sec` late (long pulse); every other frame normal."""
+    R = npc_stim.display_times.FRAME_INTERVAL
+    lag = npc_stim.display_times.AVERAGE_VSYNC_TO_DIODE_FLIP_TIME
+    slots = np.array([0, 1, 2, 3, 4, 6, *range(7, 19)])
+    display = 1 + slots * R
+    falling = display - lag
+    rising = falling - 0.002
+    falling[4] += R + off_grid_sec  # late return: pulse ~ 1 refresh + 2 ms + off_grid
+    toggles = display[::3]
+    ambiguous: list[int] = []
+    times = npc_stim.display_times.get_frame_display_times(
+        vsync_times=falling + lag,  # as passed by get_display_times: shifted by the average lag
+        on_flip_times=toggles[0::2],
+        off_flip_times=toggles[1::2],
+        vsyncs_per_flip=3,
+        vsync_rising_times=rising,
+        ambiguous_frames=ambiguous,
+    )
+    return times[: len(display)], display, ambiguous
+
+
+def test_box3_unmeasured_late_return_off_grid() -> None:
+    """Off the refresh grid: flip() returned late after an on-time swap, so the frame is placed at
+    the earliest refresh its rising edge allows (on time), not from its late falling edge."""
+    times, display, ambiguous = _box3_late_return_case(0.005)
+    R = npc_stim.display_times.FRAME_INTERVAL
+    assert np.allclose(times, display, atol=1e-4), np.round((times - display) / R, 2)
+    assert ambiguous == []
+
+
+def test_box3_unmeasured_late_return_on_grid_is_ambiguous() -> None:
+    """On the refresh grid: ambiguous (usually a genuinely late frame) - placed from the vsync
+    and reported."""
+    times, display, ambiguous = _box3_late_return_case(0.0)
+    R = npc_stim.display_times.FRAME_INTERVAL
+    assert ambiguous == [4]
+    assert np.isclose((times[4] - display[4]) / R, 1, atol=0.01)  # vsync placement: a refresh later

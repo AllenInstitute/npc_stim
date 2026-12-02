@@ -109,6 +109,25 @@ flip() returned ~4.7 ms late with a short pulse, the frame's correct refresh was
 edge, so it and the next frame were placed a refresh late (834408_2025-12-18 task frames
 214231-214232, 854390_2026-04-23 50953-50954, 852252_2026-06-24 78332)."""
 
+UNMEASURED_LONG_PULSE = 1.5
+"""Box-N blocks: frame-signal pulse (rising to falling edge), in refresh periods, above which an
+unmeasured frame's (between diode flips) falling edge may be a refresh or more late. Measured
+box-1 frames one refresh late on the vsync (172 sessions, hub experiments/timing-quartile/
+sag_test.py): pulse 1.1-1.5 refreshes, 2 of 17,477 were on screen a refresh before the falling
+edge implies; > 1.5 refreshes, 26 of 49."""
+
+OFF_GRID_RETURN_SEC = 0.0003
+"""Box-N blocks: an unmeasured frame with a long pulse (`UNMEASURED_LONG_PULSE`) whose vsync
+falling edge is at least this far off the refresh grid (its interval from the previous falling
+edge isn't a whole number of refreshes) had flip() return late, after a swap at an earlier vertical
+blank: it's placed at the earliest refresh its rising edge allows. On the grid, it's ambiguous
+(flip() returned at a vertical blank: usually a genuinely late frame) and keeps its vsync placement,
+with `frame_source` 3. All measured box-1 task/RF frames with pulse > 1.5 refreshes in 205 v0.0.303
+sessions (hub experiments/timing-quartile/out/box1_long_pulse.csv): falling edge off the grid by
+>= 0.3 ms, 731 of 748 were on screen at the earliest refresh after the rising edge (6 at the
+falling edge, 11 between), for pulses from 1.5 to > 5 refreshes; on the grid, 254 of 270 at the
+falling edge (16 at the earliest refresh)."""
+
 HELD_FRAME_MAX_PULSE = 1.1
 """Longest frame-signal pulse (vsync rising edge to falling edge), in refresh periods, for which
 a frame's vsync falling edge is used to place it after a held frame, in
@@ -415,7 +434,10 @@ class BlockDisplayTimes:
     display time comes from, was reconstructed by the sync file's `SyncPatch` inside a
     replayed interval) or 2 (constant lag in a photodiode block: the frame's diode flip was
     misassigned, see `MAX_EARLY_FRAMES`, so its display time is vsync +
-    `CONSTANT_MONITOR_LAG`). None if every frame is 0 (no patch and no constant-lag frames)."""
+    `CONSTANT_MONITOR_LAG`) or 3 (ambiguous: an unmeasured frame between diode flips in a box-N
+    block, placed from a vsync falling edge that may be a refresh or more late, see
+    `OFF_GRID_RETURN_SEC`). None if every frame is 0 (no patch and no constant-lag or
+    ambiguous frames)."""
     notes: str | None = None
     """Diagnostics for a photodiode block: frames given constant lag (`frame_source` 2), or the
     diode-flip window starting at the first vsync's rising edge."""
@@ -968,6 +990,20 @@ def get_display_times(
                 src = np.zeros(len(vsyncs), dtype=np.int8)
             src[estimate.invented_frames] = 2
 
+        ambiguous = estimate.ambiguous_frames
+        ambiguous = ambiguous[ambiguous < len(times)]
+        if len(ambiguous):
+            if src is None:
+                src = np.zeros(len(vsyncs), dtype=np.int8)
+            ambiguous = ambiguous[src[ambiguous] == 0]
+            src[ambiguous] = 3
+            amb_note = (
+                f"{len(ambiguous)} unmeasured frame(s) (between diode flips) with a long "
+                "frame-signal pulse on the refresh grid, placed from their vsync but possibly "
+                "a refresh or more late (frame_source 3)"
+            )
+            notes = amb_note if notes is None else f"{notes}; {amb_note}"
+
         results.append(
             BlockDisplayTimes(
                 block_index=block_idx,
@@ -1015,6 +1051,10 @@ class _BlockEstimate:
     )
     """Frames at the end of a box-1 block without a diode flip, given vsync + the block's
     median latency (see `reconcile_box1_frame_count`)."""
+    ambiguous_frames: npt.NDArray[np.intp] = dataclasses.field(
+        default_factory=lambda: np.array([], dtype=np.intp)
+    )
+    """Unmeasured box-N frames placed from a possibly late vsync (`frame_source` 3)."""
     """Frames given vsync + constant lag (see `MAX_EARLY_FRAMES`)."""
 
 
@@ -1115,6 +1155,7 @@ def _estimate_block_display_times(
 
     rising, falling = split_flips(flips, is_first_frame_on)
 
+    ambiguous: list[int] = []
     try:
         times = get_frame_display_times(
             vsync_times=vsyncs,
@@ -1126,6 +1167,7 @@ def _estimate_block_display_times(
             check_vsyncs=True,
             stim_id=stim_id,
             vsync_rising_times=vsync_rising_edges,
+            ambiguous_frames=ambiguous,
         )
     except (AssertionError, IndexError) as exc:
         if raise_on_error:
@@ -1187,6 +1229,7 @@ def _estimate_block_display_times(
         diode_box_frame_interval=vsyncs_per_diode_flip,
         early_frames=early,
         invented_frames=invented,
+        ambiguous_frames=np.array(sorted(set(ambiguous)), dtype=np.intp),
     )
 
 
@@ -1863,8 +1906,14 @@ def get_frame_display_times(
     check_vsyncs: bool = True,
     stim_id: str | None = None,
     vsync_rising_times: npt.NDArray | None = None,
+    ambiguous_frames: list[int] | None = None,
 ) -> npt.NDArray[np.float64]:
     """Estimate the display time of each frame from vsync falling edges and diode flips.
+
+    - `ambiguous_frames`: optional list, extended with the indices of unmeasured frames (box-N,
+      between diode flips) with a long frame-signal pulse whose falling edge is on the refresh
+      grid: placed from their vsync, but possibly a refresh or more late (see
+      `OFF_GRID_RETURN_SEC`). `get_display_times` marks them `frame_source` 3.
 
     - `vsync_rising_times`: optional, the rising edge of the frame signal for each vsync (falling
       edge). TaskControl raises the frame signal before drawing and calling `flip()`, and lowers it
@@ -2217,6 +2266,23 @@ def get_frame_display_times(
         )
         n_refreshes_per_interval = np.round(np.diff(flips) / FRAME_INTERVAL)
         assert len(n_refreshes_per_interval) == len(flips[:-1])
+        # the block's diode latency after the vertical blank where a frame is swapped in (diode flip
+        # - vsync falling edge of measured frames whose falling edge isn't late), for placing
+        # unmeasured late-return frames at the earliest refresh after their rising edge
+        n_groups = min(len(flips), len(vsync_times) // vsyncs_per_flip)
+        group_starts = np.arange(n_groups) * vsyncs_per_flip
+        measured_latency = (
+            flips[:n_groups] - (vsync_times[group_starts] - AVERAGE_VSYNC_TO_DIODE_FLIP_TIME)
+        )
+        if vsync_rising_times is not None and len(vsync_rising_times) >= len(vsync_times):
+            normal = (
+                vsync_times[group_starts] - AVERAGE_VSYNC_TO_DIODE_FLIP_TIME
+                - vsync_rising_times[group_starts]
+            ) <= HELD_FRAME_MAX_PULSE * FRAME_INTERVAL
+            measured_latency = measured_latency[normal]
+        diode_latency = (
+            float(np.median(measured_latency)) if len(measured_latency) else AVERAGE_VSYNC_TO_DIODE_FLIP_TIME
+        )
         for idx, (flip, n_refreshes) in enumerate(
             zip(flips[:-1], n_refreshes_per_interval)
         ):
@@ -2342,7 +2408,29 @@ def get_frame_display_times(
                     )
                 else:
                     lower_bound = np.full(vsyncs_per_flip, -np.inf)
-                if long_idx is None or np.any(
+                targets = vsync_times[frames].copy()  # already shifted by the average latency
+                late_return = np.zeros(vsyncs_per_flip, dtype=bool)
+                if vsync_rising_times is not None and np.all(np.isfinite(lower_bound)):
+                    # unmeasured frames (n >= 1) whose flip() may have returned a refresh or
+                    # more late: see `UNMEASURED_LONG_PULSE`, `OFF_GRID_RETURN_SEC`
+                    k = np.arange(idx * vsyncs_per_flip, (idx + 1) * vsyncs_per_flip)
+                    pulse = vsync_times[k] - AVERAGE_VSYNC_TO_DIODE_FLIP_TIME - vsync_rising_times[k]
+                    interval = vsync_times[k] - vsync_times[np.maximum(k - 1, 0)]
+                    off_grid = (
+                        np.abs(interval - np.round(interval / FRAME_INTERVAL) * FRAME_INTERVAL)
+                        >= OFF_GRID_RETURN_SEC
+                    )
+                    long_pulse = pulse > UNMEASURED_LONG_PULSE * FRAME_INTERVAL
+                    long_pulse[0] = False  # measured
+                    late_return = long_pulse & off_grid
+                    # on screen at the first vertical blank after its rising edge: diode time >=
+                    # rising edge + the block's latency after a vertical blank
+                    earliest = vsync_rising_times[k] + diode_latency
+                    lower_bound = np.where(late_return, np.maximum(lower_bound, earliest), lower_bound)
+                    targets[late_return] = earliest[late_return]
+                    if ambiguous_frames is not None:
+                        ambiguous_frames.extend(k[long_pulse & ~off_grid].tolist())
+                if long_idx is None or late_return.any() or np.any(
                     np.array(new_times)[1:] < lower_bound[1:]
                 ):
                     # placement from vsync falling-edge intervals put a frame before its frame
@@ -2351,9 +2439,7 @@ def get_frame_display_times(
                     new_times = place_frames_in_diode_interval(
                         slot_times=evenly_spaced_times,
                         lower_bounds=lower_bound,
-                        targets=vsync_times[
-                            frames
-                        ],  # already shifted by the average latency
+                        targets=targets,
                     )
             assert flips[idx + 1] not in new_times, "prematurely added next flip"
             display_times.extend(new_times)
