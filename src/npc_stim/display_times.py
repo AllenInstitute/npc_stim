@@ -100,6 +100,15 @@ FRAME_INDEX_CHECK_MAX_CLOCK_DRIFT = 20e-6
 """Max difference between a block's duration on sync and in the stim file, as a fraction of
 the duration (in addition to `FRAME_INDEX_CHECK_MAX_STEP`). See `check_frame_indices`."""
 
+SHORT_PULSE_MIN_SEPARATION_SEC = AVERAGE_VSYNC_TO_DIODE_FLIP_TIME - FRAME_INTERVAL / 2
+"""Box-N blocks: a frame with a short frame-signal pulse (<= `HELD_FRAME_MAX_PULSE`) can't be on
+screen sooner than this after its vsync falling edge (diode time): half a refresh earlier than the
+average latency, so a frame a refresh early is excluded (~3 ms after the edge) but a falling edge a
+few ms late is not. npc_stim 0.1.34-0.1.36 used `MIN_VSYNC_DIODE_FLIP_SEPARATION_SEC` (15 ms): when
+flip() returned ~4.7 ms late with a short pulse, the frame's correct refresh was 14.8 ms after the
+edge, so it and the next frame were placed a refresh late (834408_2025-12-18 task frames
+214231-214232, 854390_2026-04-23 50953-50954, 852252_2026-06-24 78332)."""
+
 HELD_FRAME_MAX_PULSE = 1.1
 """Longest frame-signal pulse (vsync rising edge to falling edge), in refresh periods, for which
 a frame's vsync falling edge is used to place it after a held frame, in
@@ -2327,7 +2336,7 @@ def get_frame_display_times(
                     lower_bound = np.where(
                         short_pulse,
                         np.maximum(
-                            lower_bound, falling + MIN_VSYNC_DIODE_FLIP_SEPARATION_SEC
+                            lower_bound, falling + SHORT_PULSE_MIN_SEPARATION_SEC
                         ),
                         lower_bound,
                     )

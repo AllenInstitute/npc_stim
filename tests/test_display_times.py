@@ -393,3 +393,28 @@ def test_box3_two_held_frames_in_one_group() -> None:
     assert np.allclose(times[: len(display)], display, atol=1e-4), np.round(
         (times[: len(display)] - display) / R, 2
     )
+
+
+def test_box3_short_pulse_late_return_not_bumped() -> None:
+    """Box-3 group where flip() for frame 1 returned ~4.7 ms late with a short frame-signal pulse,
+    and frame 2 was held for 3 refreshes (834408_2025-12-18 task frames 214230-214233). npc_stim
+    0.1.34-0.1.36 required display >= falling edge + 15 ms for short-pulse frames: frame 1's correct
+    refresh is ~14.8 ms after its late edge, so frames 1 and 2 were put a refresh late."""
+    R = npc_stim.display_times.FRAME_INTERVAL
+    lag = npc_stim.display_times.AVERAGE_VSYNC_TO_DIODE_FLIP_TIME
+    slots = np.array([0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+    display = 1 + slots * R
+    falling = display - lag
+    falling[4] += 0.0047  # flip() for frame 4 returned late
+    rising = falling - 0.007  # short pulses (as in that block)
+    toggles = np.append(display[::3], display[-1] + R)
+    times = npc_stim.display_times.get_frame_display_times(
+        vsync_times=falling,
+        on_flip_times=toggles[0::2],
+        off_flip_times=toggles[1::2],
+        vsyncs_per_flip=3,
+        vsync_rising_times=rising,
+    )
+    assert np.allclose(times[: len(display)], display, atol=1e-4), np.round(
+        (times[: len(display)] - display) / R, 2
+    )
