@@ -1327,7 +1327,7 @@ latency (toggle - vsync falling edge) used to find where the diode drifts
 PARTIAL_DIODE_MAX_DRIFT_SEC = 0.003
 """Box-1 blocks the `SyncPatch` rejected: most the running median (`PARTIAL_DIODE_DRIFT_WINDOW`)
 of the rising-toggle latency may depart from its baseline (the median of the first quarter of
-a covered stretch's rising toggles) for a frame to keep its photodiode time
+the rising toggles of a block's covered stretches) for a frame to keep its photodiode time
 (`get_diode_drift_frames`). The estimator places box-1 frames from the rising (white) toggles, so
 this is the drift of display - vsync. In the 4 task blocks that lose the diode for part of the
 block (see `_estimate_partial_photodiode_block`) the rising toggles drift later and later while
@@ -1360,14 +1360,15 @@ def get_diode_drift_frames(
     toggle_frames: npt.NDArray[np.intp],
     toggle_latency: npt.NDArray[np.float64],
     n_frames: int,
+    baseline: float | None = None,
     window: int = PARTIAL_DIODE_DRIFT_WINDOW,
     max_drift: float = PARTIAL_DIODE_MAX_DRIFT_SEC,
 ) -> npt.NDArray[np.bool_]:
     """Frames 0 to `n_frames` - 1 (one covered stretch of a box-1 block) where the diode's
     latency has drifted: the running median over `window` toggles of `toggle_latency` (rising
-    toggle - vsync falling edge, at `toggle_frames`, sorted) is more than `max_drift` from its
-    baseline, the median of the first quarter of the toggles. Each frame takes the value of the
-    last toggle at or before it (the first toggle, before that). See
+    toggle - vsync falling edge, at `toggle_frames`, sorted) is more than `max_drift` from
+    `baseline` (default: the median of the first quarter of the toggles). Each frame takes the
+    value of the last toggle at or before it (the first toggle, before that). See
     `PARTIAL_DIODE_MAX_DRIFT_SEC`.
 
     >>> frames = np.arange(0, 10_000, 2)
@@ -1381,7 +1382,8 @@ def get_diode_drift_frames(
 
     if not len(toggle_frames):
         return np.zeros(n_frames, bool)
-    baseline = float(np.median(toggle_latency[: max(len(toggle_latency) // 4, 1)]))
+    if baseline is None:
+        baseline = float(np.median(toggle_latency[: max(len(toggle_latency) // 4, 1)]))
     running = scipy.ndimage.median_filter(toggle_latency, size=window, mode="nearest")
     drifted = np.abs(running - baseline) > max_drift
     last = np.searchsorted(toggle_frames, np.arange(n_frames), side="right") - 1
@@ -1483,8 +1485,9 @@ def _estimate_partial_photodiode_block(
        `PARTIAL_DIODE_MAX_UNCOVERED_STRETCHES` uncovered stretches, and in each of them at
        `PARTIAL_DIODE_MAX_CORE_EDGE_FRACTION` diode edges per frame, over its frames further
        than `PARTIAL_DIODE_MAX_TRANSITION_FRAMES` from a covered stretch.
-    4. Drift: frames of a covered stretch where its rising-toggle latency has drifted from the
-       stretch's baseline (`get_diode_drift_frames`) are no longer covered; what remains
+    4. Drift: frames of a covered stretch where the rising-toggle latency has drifted from the
+       block's baseline, the median of the first quarter of the rising toggles of the covered
+       stretches together (`get_diode_drift_frames`), are no longer covered; what remains
        of the stretch is covered in runs of at least `PARTIAL_DIODE_MIN_RUN_FRAMES` frames.
     5. Each covered stretch is estimated as a block of its own (`_estimate_block_display_times`,
        with the patch's phantom flicker and glitches removed), with all of its checks; the
@@ -1617,18 +1620,30 @@ def _estimate_partial_photodiode_block(
             )
 
     # 4. drift: what remains of each covered stretch without the frames whose rising-toggle
-    # latency has drifted, in runs long enough to be covered
+    # latency has drifted from the block's baseline (the first quarter of the rising toggles
+    # of the covered stretches together: a stretch that starts after a partial reset of the
+    # drift, as in 706401_2024-04-22, is judged against the healthy diode), in runs long
+    # enough to be covered
+    rising_toggle_frames = np.flatnonzero(covered & (frame_edge >= 0))
+    rising_toggle_frames = rising_toggle_frames[
+        alignment.edge_rising[frame_edge[rising_toggle_frames]]
+    ]
+    rising_toggle_latency = (
+        alignment.edge_times[frame_edge[rising_toggle_frames]]
+        - vsyncs[rising_toggle_frames]
+    )
+    drift_baseline = float(
+        np.median(rising_toggle_latency[: max(len(rising_toggle_latency) // 4, 1)])
+    )
     healthy_runs: list[tuple[int, int]] = []
     for a, z in runs:
-        toggle_frames = np.flatnonzero(frame_edge[a:z] >= 0)
-        toggle_frames = toggle_frames[
-            alignment.edge_rising[frame_edge[a + toggle_frames]]
-        ]
-        toggle_latency = (
-            alignment.edge_times[frame_edge[a + toggle_frames]]
-            - vsyncs[a + toggle_frames]
+        in_run = (rising_toggle_frames >= a) & (rising_toggle_frames < z)
+        drifted = get_diode_drift_frames(
+            rising_toggle_frames[in_run] - a,
+            rising_toggle_latency[in_run],
+            z - a,
+            baseline=drift_baseline,
         )
-        drifted = get_diode_drift_frames(toggle_frames, toggle_latency, z - a)
         steps = np.diff(np.r_[0, (~drifted).astype(np.int8), 0])
         healthy_runs.extend(
             (a + int(a2), a + int(z2))
@@ -1734,7 +1749,8 @@ def _estimate_partial_photodiode_block(
             "; of the frames with diode toggles, "
             + ", ".join(f"{a}-{z - 1}" for a, z in trimmed)
             + " not used: the rising-toggle latency drifts more than "
-            f"{PARTIAL_DIODE_MAX_DRIFT_SEC * 1e3:.0f} ms from its baseline"
+            f"{PARTIAL_DIODE_MAX_DRIFT_SEC * 1e3:.0f} ms from its baseline "
+            f"({drift_baseline * 1e3:.1f} ms)"
             if trimmed
             else ""
         )

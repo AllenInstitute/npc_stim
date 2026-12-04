@@ -264,6 +264,23 @@ def test_drifting_diode_latency_is_trimmed(tmp_path, where) -> None:
     assert np.all(np.diff(block.display_times) > 0)
 
 
+def test_drift_baseline_is_the_blocks(tmp_path) -> None:
+    """A covered stretch that starts after a partial reset of the drift (706401_2024-04-22:
+    rising toggles 25 - 28 ms after 28 min, against 20 ms at the start of the block) is
+    judged against the block's baseline, not its own: none of it keeps photodiode times."""
+    present = np.zeros(N_FRAMES, bool)
+    present[:6000] = True
+    present[6500:12000] = True
+    lat_r = np.full(N_FRAMES, LAT_R)
+    lat_r[6500:12000] = LAT_R + 0.005
+    sync, stim, fi, _ = _files(tmp_path, "second", present, rising_latency=lat_r)
+    block = _block(sync, stim, fi)
+    assert block.source == "photodiode", block.reason
+    photodiode = block.frame_source != 2
+    assert np.array_equal(np.flatnonzero(photodiode)[[0, -1]], [0, 5999])
+    assert "6500-11999 not used: the rising-toggle latency drifts" in block.notes
+
+
 def test_vsyncs_not_matching_stim_file_keep_constant_lag(tmp_path) -> None:
     """The partial photodiode needs vsyncs good enough to time the frames without it
     (`get_partial_diode_vsync_problem`): a dropped refresh in the vsyncs 2 frames away from
