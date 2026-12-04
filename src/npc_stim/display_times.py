@@ -26,7 +26,8 @@ comparator glitches are removed by the sync file's `npc_sync.SyncPatch`, which a
 block whether every diode edge was explained (`SyncPatch.diode_blocks`). For a block the patch
 'cleaned', the estimator consumes the line as patched and does not remove edges itself (no
 anomalous-interval removal); a block the patch 'rejected' gets no photodiode display times
-(only the constant-lag fallback, if requested). Other blocks
+(only the constant-lag fallback, if requested), unless the diode is only missing for part of it
+(`_estimate_partial_photodiode_block`). Other blocks
 (no patch, box interval > 1, not checked) keep the estimator's own handling.
 """
 
@@ -434,13 +435,17 @@ class BlockDisplayTimes:
     display time comes from, was reconstructed by the sync file's `SyncPatch` inside a
     replayed interval) or 2 (constant lag in a photodiode block: the frame's diode flip was
     misassigned, see `MAX_EARLY_FRAMES`, so its display time is vsync +
-    `CONSTANT_MONITOR_LAG`) or 3 (ambiguous: an unmeasured frame between diode flips in a box-N
-    block, placed from a vsync falling edge that may be a refresh or more late, see
-    `OFF_GRID_RETURN_SEC`). None if every frame is 0 (no patch and no constant-lag or
-    ambiguous frames)."""
+    `CONSTANT_MONITOR_LAG`; or the frame has no diode flip, at the end of the block or outside
+    the stretches with photodiode coverage in a block where the diode is missing for part of it,
+    see `_estimate_partial_photodiode_block`: vsync + the block's measured latency) or 3
+    (ambiguous: an unmeasured frame between diode flips in a box-N block, placed from a vsync
+    falling edge that may be a refresh or more late, see `OFF_GRID_RETURN_SEC`). None if every
+    frame is 0 (no patch and no constant-lag or ambiguous frames)."""
     notes: str | None = None
-    """Diagnostics for a photodiode block: frames given constant lag (`frame_source` 2), or the
-    diode-flip window starting at the first vsync's rising edge."""
+    """Diagnostics for a photodiode block: frames given constant lag or the block's measured
+    latency (`frame_source` 2, including the frames without photodiode coverage in a block
+    where the diode is missing for part of it), or the diode-flip window starting at the first
+    vsync's rising edge."""
     frame_index_check: FrameIndexCheck | None = None
     """For `source='constant_lag'`: do the long (dropped) frames in the vsyncs match the stim
     file's (`check_frame_indices`)? `passed` is None if it couldn't be run (no stim file).
@@ -456,8 +461,9 @@ class BlockDisplayTimes:
 
     @property
     def n_constant_lag_frames(self) -> int:
-        """Frames whose display time is vsync + `CONSTANT_MONITOR_LAG`: all of them for
-        `source='constant_lag'`, else those with `frame_source` 2."""
+        """Frames whose display time is vsync + a lag (not measured with the photodiode): all
+        of them for `source='constant_lag'` (`CONSTANT_MONITOR_LAG`), else those with
+        `frame_source` 2 (`CONSTANT_MONITOR_LAG` or the block's measured latency)."""
         if self.source == "constant_lag":
             return len(self.vsync_times)
         return 0 if self.frame_source is None else int(np.sum(self.frame_source == 2))
@@ -738,6 +744,10 @@ def get_display_times(
       frames (`frame_source` 2, listed in `BlockDisplayTimes.notes`)
     - diode flips are kept from the first vsync's falling edge; if the estimate fails, it's
       retried from the first vsync's rising edge (recorded in `notes`)
+    - a box-1 block whose photodiode edges the `SyncPatch` rejected because the diode is missing
+      for a contiguous part of it gets photodiode times where the diode is present, and vsync +
+      the block's measured latency elsewhere (`frame_source` 2, described in `notes`): see
+      `_estimate_partial_photodiode_block`. If it doesn't qualify, why is added to `reason`.
     - `raise_on_error`: re-raise errors from the estimator instead of recording the block as
       not using the photodiode.
     - stims without visual stims timed by display times (`STIMS_WITHOUT_DISPLAY_TIMED_VISUAL_STIMS`:
@@ -866,10 +876,98 @@ def get_display_times(
                 frame_index_check=check,
             )
 
+        def photodiode_block(
+            estimate: _BlockEstimate,
+            notes: str | None,
+            vsyncs_per_diode_flip: int,
+            stim_id: str,
+        ) -> BlockDisplayTimes:
+            assert estimate.times is not None
+            times = estimate.times
+            src = frame_source(vsyncs, times)
+            if len(estimate.uncovered_frames):
+                # the note is made with the estimate (`_estimate_partial_photodiode_block`)
+                notes = (
+                    estimate.notes if notes is None else f"{notes}; {estimate.notes}"
+                )
+                if src is None:
+                    src = np.zeros(len(vsyncs), dtype=np.int8)
+                src[estimate.uncovered_frames] = 2
+            if len(estimate.early_frames):
+                early_note = (
+                    f"{len(estimate.early_frames)} frame(s) with a diode flip less than "
+                    f"{MIN_VSYNC_DIODE_FLIP_SEPARATION_SEC * 1e3:.0f} ms after their vsync rising edge "
+                    f"(flip misassigned) given vsync + constant lag (frame_source 2): frame(s) "
+                    + ", ".join(str(int(i)) for i in estimate.early_frames)
+                )
+                logger.warning(f"{stim_id}: Block {block_idx}: {early_note}")
+                notes = early_note if notes is None else f"{notes}; {early_note}"
+                if src is None:
+                    src = np.zeros(len(vsyncs), dtype=np.int8)
+                src[estimate.early_frames] = 2
+
+            if len(estimate.invented_frames):
+                invented_note = (
+                    f"{len(estimate.invented_frames)} frame(s) without a measured or supported diode "
+                    "flip (at the end of the block, or an unsupported first OFF frame) are given "
+                    "vsync + the block's median latency (frame_source 2): "
+                    "frame(s) "
+                    + ", ".join(str(int(i)) for i in estimate.invented_frames)
+                )
+                logger.warning(f"{stim_id}: Block {block_idx}: {invented_note}")
+                notes = invented_note if notes is None else f"{notes}; {invented_note}"
+                if src is None:
+                    src = np.zeros(len(vsyncs), dtype=np.int8)
+                src[estimate.invented_frames] = 2
+
+            ambiguous = estimate.ambiguous_frames
+            ambiguous = ambiguous[ambiguous < len(times)]
+            if len(ambiguous):
+                if src is None:
+                    src = np.zeros(len(vsyncs), dtype=np.int8)
+                ambiguous = ambiguous[src[ambiguous] == 0]
+                src[ambiguous] = 3
+                amb_note = (
+                    f"{len(ambiguous)} unmeasured frame(s) (between diode flips) with a long "
+                    "frame-signal pulse on the refresh grid, placed from their vsync but possibly "
+                    "a refresh or more late (frame_source 3)"
+                )
+                notes = amb_note if notes is None else f"{notes}; {amb_note}"
+
+            logger.info(f"Added frame display times for {stim_path}")
+            return BlockDisplayTimes(
+                block_index=block_idx,
+                stim_path=stim_path,
+                vsync_times=vsyncs,
+                display_times=times + MONITOR_CENTER_REFRESH_TIME,
+                source="photodiode",
+                diode_box_frame_interval=vsyncs_per_diode_flip,
+                frame_source=src,
+                notes=notes,
+            )
+
         diode_record = _diode_block_record(sync_data, vsyncs)
         if diode_record is not None and diode_record.status == "rejected":
             msg = f"SyncPatch rejected the block's photodiode edges: {diode_record.reason}"
             logger.warning(f"{sync_data} block {block_idx}: {msg}")
+            if not overlaps_unknown and stim_path is not None:
+                # the diode may be missing for only part of the block
+                partial_id = f"{stim_path.parent.name}_{block_idx}_{stim_path.stem}"
+                partial = _estimate_partial_photodiode_block(
+                    sync_data,
+                    vsyncs,
+                    stim_path,
+                    block_idx=block_idx,
+                    stim_id=partial_id,
+                )
+                if partial.reason is None:
+                    partial = dataclasses.replace(
+                        partial, notes=f"{partial.notes} ({msg})"
+                    )
+                    logger.warning(f"{partial_id}: Block {block_idx}: {partial.notes}")
+                    results.append(photodiode_block(partial, None, 1, partial_id))
+                    continue
+                msg = f"{msg}; not used where present: {partial.reason}"
             # the vsyncs are fine (unless the block also overlaps an unknown span): the
             # fallback applies, as for any other block whose photodiode can't be used
             results.append(
@@ -962,61 +1060,9 @@ def get_display_times(
             )
             continue
 
-        times = estimate.times
-        src = frame_source(vsyncs, times)
-        if len(estimate.early_frames):
-            early_note = (
-                f"{len(estimate.early_frames)} frame(s) with a diode flip less than "
-                f"{MIN_VSYNC_DIODE_FLIP_SEPARATION_SEC * 1e3:.0f} ms after their vsync rising edge "
-                f"(flip misassigned) given vsync + constant lag (frame_source 2): frame(s) "
-                + ", ".join(str(int(i)) for i in estimate.early_frames)
-            )
-            logger.warning(f"{stim_id}: Block {block_idx}: {early_note}")
-            notes = early_note if notes is None else f"{notes}; {early_note}"
-            if src is None:
-                src = np.zeros(len(vsyncs), dtype=np.int8)
-            src[estimate.early_frames] = 2
-
-        if len(estimate.invented_frames):
-            invented_note = (
-                f"{len(estimate.invented_frames)} frame(s) without a measured or supported diode "
-                "flip (at the end of the block, or an unsupported first OFF frame) are given "
-                "vsync + the block's median latency (frame_source 2): "
-                "frame(s) " + ", ".join(str(int(i)) for i in estimate.invented_frames)
-            )
-            logger.warning(f"{stim_id}: Block {block_idx}: {invented_note}")
-            notes = invented_note if notes is None else f"{notes}; {invented_note}"
-            if src is None:
-                src = np.zeros(len(vsyncs), dtype=np.int8)
-            src[estimate.invented_frames] = 2
-
-        ambiguous = estimate.ambiguous_frames
-        ambiguous = ambiguous[ambiguous < len(times)]
-        if len(ambiguous):
-            if src is None:
-                src = np.zeros(len(vsyncs), dtype=np.int8)
-            ambiguous = ambiguous[src[ambiguous] == 0]
-            src[ambiguous] = 3
-            amb_note = (
-                f"{len(ambiguous)} unmeasured frame(s) (between diode flips) with a long "
-                "frame-signal pulse on the refresh grid, placed from their vsync but possibly "
-                "a refresh or more late (frame_source 3)"
-            )
-            notes = amb_note if notes is None else f"{notes}; {amb_note}"
-
         results.append(
-            BlockDisplayTimes(
-                block_index=block_idx,
-                stim_path=stim_path,
-                vsync_times=vsyncs,
-                display_times=times + MONITOR_CENTER_REFRESH_TIME,
-                source="photodiode",
-                diode_box_frame_interval=vsyncs_per_diode_flip,
-                frame_source=src,
-                notes=notes,
-            )
+            photodiode_block(estimate, notes, vsyncs_per_diode_flip, stim_id)
         )
-        logger.info(f"Added frame display times for {stim_path}")
 
     assert len(results) == len(
         vsync_times_in_blocks
@@ -1056,6 +1102,13 @@ class _BlockEstimate:
     )
     """Unmeasured box-N frames placed from a possibly late vsync (`frame_source` 3)."""
     """Frames given vsync + constant lag (see `MAX_EARLY_FRAMES`)."""
+    uncovered_frames: npt.NDArray[np.intp] = dataclasses.field(
+        default_factory=lambda: np.array([], dtype=np.intp)
+    )
+    """Frames of a box-1 block outside the stretches with photodiode coverage, given vsync +
+    the block's measured latency (`_estimate_partial_photodiode_block`)."""
+    notes: str | None = None
+    """Description of `uncovered_frames`."""
 
 
 def _estimate_block_display_times(
@@ -1230,6 +1283,272 @@ def _estimate_block_display_times(
         early_frames=early,
         invented_frames=invented,
         ambiguous_frames=np.array(sorted(set(ambiguous)), dtype=np.intp),
+    )
+
+
+PARTIAL_DIODE_MIN_RUN_FRAMES = 3600
+"""Box-1 blocks the `SyncPatch` rejected: fewest consecutive frames (1 min), each with its diode
+toggle, for a stretch to keep photodiode display times (`_estimate_partial_photodiode_block`).
+In the task blocks that lose the diode (see there), the covered stretches are 25,670 - 211,587
+frames, and the longest run of toggles while the diode fades out is 298 frames
+(706401_2024-04-23); in 699847_2024-04-17 Spontaneous, whose diode drops out every ~200 frames,
+439."""
+
+PARTIAL_DIODE_MAX_TRANSITION_FRAMES = 7200
+"""Box-1 blocks the `SyncPatch` rejected: frames (2 min) next to a stretch with photodiode
+coverage over which the diode may fade out or come back with some of its toggles
+(`_estimate_partial_photodiode_block`). The diode faded out over 2,740 frames (46 s,
+706401_2024-04-22) and 3,402 frames (57 s, 706401_2024-04-23), and came back within a frame
+(699847_2024-04-18, 706401_2024-04-24); a stretch of 1,654 frames between two covered ones had
+84% of its toggles (706401_2024-04-22)."""
+
+PARTIAL_DIODE_MAX_CORE_EDGE_FRACTION = 0.01
+"""Box-1 blocks the `SyncPatch` rejected: most diode edges (of any kind), as a fraction of the
+frames of an uncovered stretch more than `PARTIAL_DIODE_MAX_TRANSITION_FRAMES` from a covered
+one, for the diode to count as absent there (`_estimate_partial_photodiode_block`). A working
+box-1 diode has an edge per frame. Where the diode is absent there are only sporadic edges:
+94 over 97,757 frames (0.10%, 699847_2024-04-18) and 116 over 93,757 (0.12%,
+706401_2024-04-24); where it drops out, 96% of the frames have their toggle
+(699847_2024-04-17 Spontaneous)."""
+
+PARTIAL_DIODE_MAX_UNCOVERED_STRETCHES = 2
+"""Box-1 blocks the `SyncPatch` rejected: most separate stretches without photodiode coverage
+(`_estimate_partial_photodiode_block`): the diode lost at the start or the end of a block,
+and/or once in the middle. Of the 2,147 blocks (1,205 box-1) of 367 sessions in hub
+experiments/timing-quartile (audit_display.py), 5 were rejected by the patch: 4 task blocks
+lose the diode at the start or the end (706401_2024-04-22 also has a 28 s fade and recovery
+in the middle), and 699847_2024-04-17 Spontaneous drops out every ~200 frames."""
+
+
+def _estimate_partial_photodiode_block(
+    sync_data: npc_sync.SyncDataset,
+    vsyncs: npt.NDArray[np.float64],
+    stim_path: upath.UPath,
+    block_idx: int,
+    stim_id: str,
+) -> _BlockEstimate:
+    """Photodiode display times for a box-1 block whose diode edges the `SyncPatch` rejected
+    because the diode is missing for part of it: frames in stretches with photodiode coverage
+    get photodiode times, the others vsync + the block's measured latency (`uncovered_frames`,
+    `frame_source` 2). Otherwise `reason` says why the block can't use the photodiode.
+
+    In 4 task blocks the diode is missing for a contiguous part of the block and the patch
+    rejected the whole block, which then got vsync + `CONSTANT_MONITOR_LAG`: the first 29 min
+    of 699847_2024-04-18 and 28 min of 706401_2024-04-24 (it then came on within a frame), and
+    the end of 706401_2024-04-22 (after 36 min) and 706401_2024-04-23 (the last 2 min), where
+    it faded out over about a minute. In the 2 that lost it at the start, the covered part
+    now gets photodiode times. In the 2 where it faded out, the covered part still fails the
+    checks (4.): over the 10 - 30 min before the diode is lost, its rising (white) toggles
+    come later and later after the vsync (20 -> 34 ms) while the falling ones stay at ~19 ms,
+    so the photodiode times there drift up to ~13 ms late (a diode artefact: one polarity
+    only); they keep vsync + `CONSTANT_MONITOR_LAG`.
+
+    The block's diode edges are aligned with its frames as the patch does
+    (`npc_sync.align_diode_toggles`). Then:
+
+    1. Covered stretches: runs of at least `PARTIAL_DIODE_MIN_RUN_FRAMES` consecutive frames
+       that each have their toggle (frames in the block's first/last
+       `npc_sync.DIODE_BOUNDARY_FRAMES` count as having one, as in the patch). Frames in the
+       partially covered transition between a covered stretch and the stretch without the
+       diode are not covered: their toggles aren't reliably there.
+    2. The diode must be consistent where it is present: no diode edge inside a covered stretch
+       that is none of a toggle, phantom flicker or a glitch, and no frame interval there
+       where the stim file and the diode disagree on a held frame (the patch's checks).
+    3. The diode must be absent, not dropping out, elsewhere: at most
+       `PARTIAL_DIODE_MAX_UNCOVERED_STRETCHES` uncovered stretches, and in each of them at
+       `PARTIAL_DIODE_MAX_CORE_EDGE_FRACTION` diode edges per frame, over its frames further
+       than `PARTIAL_DIODE_MAX_TRANSITION_FRAMES` from a covered stretch.
+    4. Each covered stretch is estimated as a block of its own (`_estimate_block_display_times`,
+       with the patch's phantom flicker and glitches removed), with all of its checks; the
+       stretches together must pass `get_residual_step_problem`.
+    5. Uncovered frames get vsync + the median display - vsync latency of the measured frames
+       of the covered stretches, and all display times must be in order.
+    """
+    import npc_sync.patch as sync_patch
+
+    def fail(reason: str) -> _BlockEstimate:
+        return _BlockEstimate(None, reason, diode_box_frame_interval=1, retryable=False)
+
+    stim_data = npc_stim.stim.get_h5_stim_data(stim_path)
+    try:
+        box = get_diode_box_frame_interval(stim_data)
+        n_expected = npc_stim.stim.get_total_stim_frames(stim_data)
+        frame_intervals = stim_data["frameIntervals"][:]
+    finally:
+        stim_data.close()
+    n = len(vsyncs)
+    if box != 1:
+        return fail(f"diodeBoxFrameInterval is {box}, not 1")
+    if n != n_expected or len(frame_intervals) != n - 1:
+        return fail(f"{n} vsyncs, expected {n_expected} from stim file")
+
+    # the block's diode edges, as the patch aligns them (`npc_sync.build_sync_patch`)
+    rising = sync_data.get_rising_edges("stim_photodiode", units="seconds")
+    falling = sync_data.get_falling_edges("stim_photodiode", units="seconds")
+    edges = np.concatenate([rising, falling])
+    edge_rising = np.r_[np.ones(len(rising), bool), np.zeros(len(falling), bool)]
+    order = np.argsort(edges, kind="stable")
+    edges, edge_rising = edges[order], edge_rising[order]
+    in_block = (edges >= vsyncs[0]) & (
+        edges < vsyncs[-1] + sync_patch.DIODE_BLOCK_END_PADDING_SEC
+    )
+    vsync_rising_edges = get_vsync_rising_edges(sync_data, vsyncs)
+    try:
+        alignment = sync_patch.align_diode_toggles(
+            vsyncs,
+            frame_intervals,
+            edges[in_block],
+            edge_rising[in_block],
+            frame_signal_rising=vsync_rising_edges,
+        )
+    except sync_patch.DiodeOffsetUndetermined as exc:
+        return fail(f"frame <-> diode edge offset undetermined: {exc}")
+    frame_edge = alignment.frame_edge
+
+    # 1. covered stretches
+    has_toggle = frame_edge >= 0
+    has_toggle[: sync_patch.DIODE_BOUNDARY_FRAMES] = True
+    has_toggle[n - sync_patch.DIODE_BOUNDARY_FRAMES :] = True
+    steps = np.diff(np.r_[0, has_toggle.astype(np.int8), 0])
+    runs = [
+        (int(a), int(z))
+        for a, z in zip(
+            np.flatnonzero(steps == 1), np.flatnonzero(steps == -1), strict=True
+        )
+        if z - a >= PARTIAL_DIODE_MIN_RUN_FRAMES
+    ]
+    if not runs:
+        return fail(
+            f"no stretch of {PARTIAL_DIODE_MIN_RUN_FRAMES} or more consecutive frames with "
+            "a diode toggle"
+        )
+    covered = np.zeros(n, bool)
+    for a, z in runs:
+        covered[a:z] = True
+
+    # 2. consistent where present: edge_frame is the frame before an unexplained edge
+    unexplained = alignment.edge_frame[
+        alignment.edge_class == sync_patch.DIODE_UNEXPLAINED
+    ]
+    unexplained = unexplained[(unexplained >= 0) & (unexplained < n - 1)]
+    n_unexplained = int(np.sum(covered[unexplained] & covered[unexplained + 1]))
+    held = alignment.long_interval_mismatch["other"]
+    n_held = int(np.sum(covered[held] & covered[held + 1]))
+    if n_unexplained or n_held:
+        return fail(
+            "the diode is inconsistent where it is present: "
+            f"{n_unexplained} unexplained diode edge(s) and {n_held} frame interval(s) "
+            "where the stim file and the diode disagree on a held frame, in stretches "
+            "where every frame has its toggle"
+        )
+
+    # 3. absent elsewhere
+    steps = np.diff(np.r_[0, (~covered).astype(np.int8), 0])
+    uncovered_stretches = list(
+        zip(
+            np.flatnonzero(steps == 1).tolist(),
+            np.flatnonzero(steps == -1).tolist(),
+            strict=True,
+        )
+    )
+    if not uncovered_stretches:
+        return fail("every frame is in a stretch with photodiode coverage")
+    if len(uncovered_stretches) > PARTIAL_DIODE_MAX_UNCOVERED_STRETCHES:
+        return fail(
+            f"{len(uncovered_stretches)} separate stretches without photodiode coverage "
+            f"(at most {PARTIAL_DIODE_MAX_UNCOVERED_STRETCHES}): the diode drops out, it "
+            "isn't missing for part of the block"
+        )
+    for a, z in uncovered_stretches:
+        lo = a + PARTIAL_DIODE_MAX_TRANSITION_FRAMES if a > 0 else a
+        hi = z - PARTIAL_DIODE_MAX_TRANSITION_FRAMES if z < n else z
+        if hi <= lo:
+            continue
+        n_edges = int(
+            np.sum(
+                (alignment.edge_times >= vsyncs[lo])
+                & (alignment.edge_times < vsyncs[hi - 1])
+            )
+        )
+        if n_edges > PARTIAL_DIODE_MAX_CORE_EDGE_FRACTION * (hi - lo):
+            return fail(
+                f"{n_edges} diode edge(s) over frames {lo}-{hi - 1} (without photodiode "
+                f"coverage, more than {PARTIAL_DIODE_MAX_TRANSITION_FRAMES} frames from a "
+                "covered stretch): the diode drops out there, it isn't missing"
+            )
+
+    # 4. each covered stretch as a block of its own, with the patch's cleaning
+    removable = np.zeros(len(alignment.edge_times), bool)
+    removable[alignment.removable] = True
+    times = np.full(n, np.nan)
+    early: list[npt.NDArray[np.intp]] = []
+    invented: list[npt.NDArray[np.intp]] = []
+    ambiguous: list[npt.NDArray[np.intp]] = []
+    for a, z in runs:
+        toggles = frame_edge[a:z][frame_edge[a:z] >= 0]
+        # from the first edge in the block / up to the last, at the block's ends
+        lo = 0 if a == 0 else int(toggles[0])
+        hi = len(alignment.edge_times) if z == n else int(toggles[-1]) + 1
+        keep = np.arange(lo, hi)
+        keep = keep[~removable[keep]]
+        run_edges, run_rising = alignment.edge_times[keep], alignment.edge_rising[keep]
+        first_frame_starts = [float(vsyncs[a])]
+        if (rise := get_first_frame_start(sync_data, vsyncs[a:z])) < vsyncs[a]:
+            first_frame_starts.append(rise)
+        for first_frame_start in first_frame_starts:
+            estimate = _estimate_block_display_times(
+                sync_data_name=str(sync_data),
+                block_idx=block_idx,
+                stim_id=f"{stim_id} frames {a}-{z - 1}",
+                vsyncs=vsyncs[a:z],
+                vsync_rising_edges=vsync_rising_edges[a:z],
+                rising=run_edges[run_rising],
+                falling=run_edges[~run_rising],
+                first_frame_start=first_frame_start,
+                vsyncs_per_diode_flip=1,
+                expected_vsyncs=z - a,
+                diode_cleaned=True,
+                raise_on_error=False,
+            )
+            if estimate.reason is None or not estimate.retryable:
+                break
+        if estimate.reason is not None or estimate.times is None:
+            return fail(f"covered frames {a}-{z - 1}: {estimate.reason}")
+        times[a:z] = estimate.times
+        early.append(estimate.early_frames + a)
+        invented.append(estimate.invented_frames + a)
+        ambiguous.append(estimate.ambiguous_frames + a)
+    if (
+        problem := get_residual_step_problem(times[covered], vsyncs[covered])
+    ) is not None:
+        return fail(f"covered frames together: {problem}")
+
+    # 5. vsync + the block's measured latency elsewhere
+    measured = covered.copy()
+    measured[np.concatenate(early + invented)] = False
+    latency = float(np.median(times[measured] - vsyncs[measured]))
+    uncovered = np.flatnonzero(~covered)
+    times[uncovered] = vsyncs[uncovered] + latency
+    if not np.all(np.diff(times) > 0):
+        return fail(
+            "vsync + the measured latency for the frames without photodiode coverage is out "
+            "of order with the photodiode times"
+        )
+    notes = (
+        f"{len(uncovered)} frame(s) without photodiode coverage (frames "
+        + ", ".join(f"{a}-{z - 1}" for a, z in uncovered_stretches)
+        + ") given vsync + the block's measured latency, "
+        f"{(latency + MONITOR_CENTER_REFRESH_TIME) * 1e3:.1f} ms (frame_source 2); photodiode "
+        "for frames " + ", ".join(f"{a}-{z - 1}" for a, z in runs)
+    )
+    return _BlockEstimate(
+        times,
+        diode_box_frame_interval=1,
+        early_frames=np.concatenate(early).astype(np.intp),
+        invented_frames=np.concatenate(invented).astype(np.intp),
+        ambiguous_frames=np.concatenate(ambiguous).astype(np.intp),
+        uncovered_frames=uncovered.astype(np.intp),
+        notes=notes,
     )
 
 
