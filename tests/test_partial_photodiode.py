@@ -214,16 +214,71 @@ def test_too_little_coverage_is_still_rejected(tmp_path) -> None:
     assert "no stretch of" in block.reason
 
 
-def test_fading_diode_is_still_rejected(tmp_path) -> None:
-    """The white (rising) toggles come later and later after the vsync before the diode is
-    lost (706401_2024-04-22/23: 20 -> 34 ms over the last 10 - 30 min): the photodiode times
-    drift by more than half a refresh and the estimator's checks reject the covered stretch.
-    """
+@pytest.mark.parametrize("where", ("end", "middle"))
+def test_drifting_diode_latency_is_trimmed(tmp_path, where) -> None:
+    """The white (rising) toggles come later and later after the vsync (706401_2024-04-22/23:
+    20 -> 34 ms before the diode is lost; also with resets in the middle of a stretch):
+    frames where the running median of the rising-toggle latency is more than
+    `PARTIAL_DIODE_MAX_DRIFT_SEC` from the stretch's baseline lose their photodiode times and
+    get vsync + the latency measured on the other covered frames. Without the trim, the
+    residual step check rejected the whole block."""
     present = np.zeros(N_FRAMES, bool)
-    present[:10000] = True
     lat_r = np.full(N_FRAMES, LAT_R)
-    lat_r[8000:10000] = np.linspace(LAT_R, 0.030, 2000)
-    sync, stim, fi, _ = _files(tmp_path, "fading", present, rising_latency=lat_r)
+    if where == "end":
+        # diode lost after frame 10,000, drifting 20 -> 30 ms over its last 2,000 frames
+        present[:10000] = True
+        lat_r[8000:10000] = np.linspace(LAT_R, 0.030, 2000)
+        drift_starts = 8000 + 0.3 * 2000  # where it reaches baseline + 3 ms
+    else:
+        # diode lost after frame 14,000; 20 -> 30 -> 20 ms over frames 6,000-8,000
+        present[:14000] = True
+        lat_r[6000:7000] = np.linspace(LAT_R, 0.030, 1000)
+        lat_r[7000:8000] = np.linspace(0.030, LAT_R, 1000)
+    sync, stim, fi, display = _files(tmp_path, where, present, rising_latency=lat_r)
+    block = _block(sync, stim, fi)
+    assert block.source == "photodiode", block.reason
+    assert "not used: the rising-toggle latency drifts" in block.notes
+    photodiode = block.frame_source != 2
+    on = np.arange(N_FRAMES) % 2 == 0
+    if where == "end":
+        # (to within a toggle pair: vsync jitter)
+        assert np.flatnonzero(photodiode)[0] == 0
+        assert abs(np.flatnonzero(photodiode)[-1] + 1 - drift_starts) <= 4
+    else:
+        steps = np.flatnonzero(np.diff(np.r_[0, photodiode.astype(int), 0]))
+        runs = list(zip(steps[::2], steps[1::2]))
+        assert len(runs) == 2, runs
+        # the running median of each side of the triangle (monotonic over the window) passes
+        # baseline + 3 ms 300 frames from its start
+        assert runs[0][0] == 0 and abs(runs[0][1] - 6300) <= 4, runs
+        assert abs(runs[1][0] - 7700) <= 4 and runs[1][1] == 14000, runs
+    # photodiode frames are where the diode put them; all within 3 ms of the baseline (+ jitter)
+    measured = photodiode & on
+    expected = display + lat_r + dt.MONITOR_CENTER_REFRESH_TIME
+    assert np.max(np.abs(block.display_times[measured] - expected[measured])) < 2e-5
+    assert np.all(lat_r[measured] - LAT_R <= dt.PARTIAL_DIODE_MAX_DRIFT_SEC + 1e-4)
+    # the other frames get vsync + the latency of the photodiode frames
+    latency = block.display_times - block.vsync_times
+    assert np.allclose(latency[~photodiode], np.median(latency[photodiode]))
+    assert abs(np.median(latency[photodiode]) - (np.median(latency[measured]))) < 1e-4
+    assert np.all(np.diff(block.display_times) > 0)
+
+
+def test_vsyncs_not_matching_stim_file_keep_constant_lag(tmp_path) -> None:
+    """The partial photodiode needs vsyncs good enough to time the frames without it
+    (`get_partial_diode_vsync_problem`): a dropped refresh in the vsyncs 2 frames away from
+    the stim file's fails the frame index check, so the block keeps vsync + constant lag."""
+    present = np.zeros(N_FRAMES, bool)
+    present[6000:] = True
+    sync, stim, fi, _ = _files(tmp_path, "gate", present)
+    stim_fi = fi.copy()
+    stim_fi[[150, 152]] = stim_fi[[152, 150]]
+    with h5py.File(stim, "r+") as f:
+        f["frameIntervals"][:] = stim_fi
     block = _block(sync, stim, fi)
     assert block.source == "constant_lag"
-    assert "not used where present: covered frames 0-9999" in block.reason
+    assert "vsyncs not good enough to time frames without the photodiode" in block.reason
+    assert "don't match the stim file's frameIntervals" in block.reason
+    assert np.allclose(
+        block.display_times - block.vsync_times, dt.CONSTANT_MONITOR_LAG
+    )

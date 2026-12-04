@@ -1319,6 +1319,130 @@ experiments/timing-quartile (audit_display.py), 5 were rejected by the patch: 4 
 lose the diode at the start or the end (706401_2024-04-22 also has a 28 s fade and recovery
 in the middle), and 699847_2024-04-17 Spontaneous drops out every ~200 frames."""
 
+PARTIAL_DIODE_DRIFT_WINDOW = 601
+"""Box-1 blocks the `SyncPatch` rejected: rising diode toggles in the running median of their
+latency (toggle - vsync falling edge) used to find where the diode drifts
+(`get_diode_drift_frames`): about 20 s."""
+
+PARTIAL_DIODE_MAX_DRIFT_SEC = 0.003
+"""Box-1 blocks the `SyncPatch` rejected: most the running median (`PARTIAL_DIODE_DRIFT_WINDOW`)
+of the rising-toggle latency may depart from its baseline (the median of the first quarter of
+a covered stretch's rising toggles) for a frame to keep its photodiode time
+(`get_diode_drift_frames`). The estimator places box-1 frames from the rising (white) toggles, so
+this is the drift of display - vsync. In the 4 task blocks that lose the diode for part of the
+block (see `_estimate_partial_photodiode_block`) the rising toggles drift later and later while
+the falling ones drift earlier (a threshold drift, with resets: their mean stays at ~21.8 ms
+while the two are within ~4 ms of each other), until the toggles are lost: rising 19 -> 34 ms
+(706401_2024-04-22), 21 -> 33 ms (706401_2024-04-23), 19 -> 29 ms (706401_2024-04-24), 19 -> 24
+ms (699847_2024-04-18). In the 198 box-1 photodiode task blocks of 367 sessions that the patch
+accepted (hub experiments/timing-quartile), the same running median of display - vsync (601
+frames of each parity) departs from the block's first-quarter median by at most 2.65 ms (7
+blocks over 2 ms, none over 3 ms). The falling toggles aren't used: they start 3 - 6 ms later
+than their eventual level after the diode comes on (699847_2024-04-18, 706401_2024-04-24) and
+jump by ~3 ms at the resets while the rising ones stay near their baseline (706401_2024-04-23)."""
+
+PARTIAL_DIODE_VSYNC_GRID_TOLERANCE = 0.25
+"""Box-1 blocks the `SyncPatch` rejected: a vsync interval more than this fraction of a refresh
+from a whole number of refreshes is off the refresh grid (`get_partial_diode_vsync_problem`).
+The same tolerance as `FRAME_INDEX_CHECK_MAX_STEP`."""
+
+PARTIAL_DIODE_MAX_OFF_GRID_FRACTION = 0.001
+"""Box-1 blocks the `SyncPatch` rejected: most vsync intervals off the refresh grid
+(`PARTIAL_DIODE_VSYNC_GRID_TOLERANCE`), as a fraction of the block's intervals, for frames
+without the photodiode to get vsync + the measured latency (`get_partial_diode_vsync_problem`).
+In the 368 task blocks of 367 sessions in hub experiments/timing-quartile, 0 - 0.097% of the
+intervals are off the grid (median 112 of ~217,000); in 357 of them every one is half of a pair
+that sums to whole refreshes (a late vsync falling edge), in the others 1 - 5 aren't. The 4
+blocks that lose the diode for part of the block: 0.063 - 0.092%, all in pairs."""
+
+
+def get_diode_drift_frames(
+    toggle_frames: npt.NDArray[np.intp],
+    toggle_latency: npt.NDArray[np.float64],
+    n_frames: int,
+    window: int = PARTIAL_DIODE_DRIFT_WINDOW,
+    max_drift: float = PARTIAL_DIODE_MAX_DRIFT_SEC,
+) -> npt.NDArray[np.bool_]:
+    """Frames 0 to `n_frames` - 1 (one covered stretch of a box-1 block) where the diode's
+    latency has drifted: the running median over `window` toggles of `toggle_latency` (rising
+    toggle - vsync falling edge, at `toggle_frames`, sorted) is more than `max_drift` from its
+    baseline, the median of the first quarter of the toggles. Each frame takes the value of the
+    last toggle at or before it (the first toggle, before that). See
+    `PARTIAL_DIODE_MAX_DRIFT_SEC`.
+
+    >>> frames = np.arange(0, 10_000, 2)
+    >>> latency = np.full(len(frames), 0.020)
+    >>> latency[4000:] = np.linspace(0.020, 0.030, 1000)   # frames 8000-9998: 20 -> 30 ms
+    >>> drifted = get_diode_drift_frames(frames, latency, 10_000)
+    >>> int(np.argmax(drifted)), bool(drifted[np.argmax(drifted):].all())
+    (8600, True)
+    """
+    import scipy.ndimage
+
+    if not len(toggle_frames):
+        return np.zeros(n_frames, bool)
+    baseline = float(np.median(toggle_latency[: max(len(toggle_latency) // 4, 1)]))
+    running = scipy.ndimage.median_filter(toggle_latency, size=window, mode="nearest")
+    drifted = np.abs(running - baseline) > max_drift
+    last = np.searchsorted(toggle_frames, np.arange(n_frames), side="right") - 1
+    return drifted[np.clip(last, 0, None)]
+
+
+def get_partial_diode_vsync_problem(
+    vsyncs: npt.NDArray[np.float64], frame_intervals: npt.NDArray[np.float64]
+) -> tuple[str | None, str]:
+    """Are a block's vsyncs good enough for its frames without the photodiode to get vsync +
+    the measured latency (`_estimate_partial_photodiode_block`)? Returns (problem, summary of
+    the measures); problem is None if they are:
+
+    - the long (dropped) frames in the vsyncs match those in the stim file
+      (`check_frame_indices`), and
+    - at most `PARTIAL_DIODE_MAX_OFF_GRID_FRACTION` of the vsync intervals are more than
+      `PARTIAL_DIODE_VSYNC_GRID_TOLERANCE` of a refresh (the median stim-file frame interval)
+      off the refresh grid, and each of them is next to one that it sums to whole refreshes
+      with (one late vsync falling edge).
+
+    >>> v = np.arange(10_000) / 60
+    >>> v[5000:] += 1 / 60                  # a dropped refresh after frame 4999
+    >>> v[3000] += 0.4 / 60                 # a late falling edge
+    >>> get_partial_diode_vsync_problem(v, np.diff(v))[0] is None
+    True
+    >>> v[7000:] += 0.4 / 60                # a step of 0.4 refresh: not a late edge
+    >>> get_partial_diode_vsync_problem(v, np.diff(v))[0]
+    '1 vsync interval(s) off the refresh grid not explained by a late falling edge'
+    """
+    check = check_frame_indices(vsyncs, frame_intervals)
+    period = float(np.median(frame_intervals))
+    x = np.diff(vsyncs) / period
+    off = np.abs(x - np.round(x)) > PARTIAL_DIODE_VSYNC_GRID_TOLERANCE
+    pair = x[:-1] + x[1:]
+    pair_on_grid = np.abs(pair - np.round(pair)) <= PARTIAL_DIODE_VSYNC_GRID_TOLERANCE
+    explained = np.zeros(len(x), bool)
+    explained[:-1] |= pair_on_grid
+    explained[1:] |= pair_on_grid
+    n_off, n_unexplained = int(off.sum()), int((off & ~explained).sum())
+    summary = (
+        f"{n_off} of {len(x)} vsync intervals ({100 * n_off / max(len(x), 1):.3f}%) more than "
+        f"{PARTIAL_DIODE_VSYNC_GRID_TOLERANCE} refresh off the grid, {n_unexplained} not "
+        f"explained by a late falling edge; {check.summary}"
+    )
+    problems = []
+    if not check.passed:
+        problems.append(
+            "the long frames in the vsyncs don't match the stim file's frameIntervals"
+        )
+    if n_off > PARTIAL_DIODE_MAX_OFF_GRID_FRACTION * len(x):
+        problems.append(
+            f"{n_off} vsync intervals off the refresh grid (more than "
+            f"{100 * PARTIAL_DIODE_MAX_OFF_GRID_FRACTION:.1f}%)"
+        )
+    if n_unexplained:
+        problems.append(
+            f"{n_unexplained} vsync interval(s) off the refresh grid not explained by a late "
+            "falling edge"
+        )
+    return ("; ".join(problems) or None), summary
+
 
 def _estimate_partial_photodiode_block(
     sync_data: npc_sync.SyncDataset,
@@ -1336,16 +1460,17 @@ def _estimate_partial_photodiode_block(
     rejected the whole block, which then got vsync + `CONSTANT_MONITOR_LAG`: the first 29 min
     of 699847_2024-04-18 and 28 min of 706401_2024-04-24 (it then came on within a frame), and
     the end of 706401_2024-04-22 (after 36 min) and 706401_2024-04-23 (the last 2 min), where
-    it faded out over about a minute. In the 2 that lost it at the start, the covered part
-    now gets photodiode times. In the 2 where it faded out, the covered part still fails the
-    checks (4.): over the 10 - 30 min before the diode is lost, its rising (white) toggles
-    come later and later after the vsync (20 -> 34 ms) while the falling ones stay at ~19 ms,
-    so the photodiode times there drift up to ~13 ms late (a diode artefact: one polarity
-    only); they keep vsync + `CONSTANT_MONITOR_LAG`.
+    it faded out over about a minute. In all 4, the diode's rising (white) toggles come later
+    and later after the vsync while the falling ones come earlier (a diode artefact, see
+    `PARTIAL_DIODE_MAX_DRIFT_SEC`), up to 10 - 15 ms before the diode is lost, and the
+    photodiode times follow the rising toggles: the drifted frames are trimmed from the
+    covered stretches (4.).
 
     The block's diode edges are aligned with its frames as the patch does
     (`npc_sync.align_diode_toggles`). Then:
 
+    0. The vsyncs must be good enough to time frames without the photodiode
+       (`get_partial_diode_vsync_problem`).
     1. Covered stretches: runs of at least `PARTIAL_DIODE_MIN_RUN_FRAMES` consecutive frames
        that each have their toggle (frames in the block's first/last
        `npc_sync.DIODE_BOUNDARY_FRAMES` count as having one, as in the patch). Frames in the
@@ -1358,11 +1483,15 @@ def _estimate_partial_photodiode_block(
        `PARTIAL_DIODE_MAX_UNCOVERED_STRETCHES` uncovered stretches, and in each of them at
        `PARTIAL_DIODE_MAX_CORE_EDGE_FRACTION` diode edges per frame, over its frames further
        than `PARTIAL_DIODE_MAX_TRANSITION_FRAMES` from a covered stretch.
-    4. Each covered stretch is estimated as a block of its own (`_estimate_block_display_times`,
+    4. Drift: frames of a covered stretch where its rising-toggle latency has drifted from the
+       stretch's baseline (`get_diode_drift_frames`) are no longer covered; what remains
+       of the stretch is covered in runs of at least `PARTIAL_DIODE_MIN_RUN_FRAMES` frames.
+    5. Each covered stretch is estimated as a block of its own (`_estimate_block_display_times`,
        with the patch's phantom flicker and glitches removed), with all of its checks; the
        stretches together must pass `get_residual_step_problem`.
-    5. Uncovered frames get vsync + the median display - vsync latency of the measured frames
-       of the covered stretches, and all display times must be in order.
+    6. Uncovered frames (including drifted ones) get vsync + the median display - vsync
+       latency of the measured frames of the covered stretches, and all display times must
+       be in order.
     """
     import npc_sync.patch as sync_patch
 
@@ -1381,6 +1510,16 @@ def _estimate_partial_photodiode_block(
         return fail(f"diodeBoxFrameInterval is {box}, not 1")
     if n != n_expected or len(frame_intervals) != n - 1:
         return fail(f"{n} vsyncs, expected {n_expected} from stim file")
+
+    # 0. vsyncs good enough for the frames without the photodiode
+    vsync_problem, vsync_summary = get_partial_diode_vsync_problem(
+        vsyncs, frame_intervals
+    )
+    if vsync_problem is not None:
+        return fail(
+            f"vsyncs not good enough to time frames without the photodiode: {vsync_problem} "
+            f"({vsync_summary})"
+        )
 
     # the block's diode edges, as the patch aligns them (`npc_sync.build_sync_patch`)
     rising = sync_data.get_rising_edges("stim_photodiode", units="seconds")
@@ -1477,7 +1616,49 @@ def _estimate_partial_photodiode_block(
                 "covered stretch): the diode drops out there, it isn't missing"
             )
 
-    # 4. each covered stretch as a block of its own, with the patch's cleaning
+    # 4. drift: what remains of each covered stretch without the frames whose rising-toggle
+    # latency has drifted, in runs long enough to be covered
+    healthy_runs: list[tuple[int, int]] = []
+    for a, z in runs:
+        toggle_frames = np.flatnonzero(frame_edge[a:z] >= 0)
+        toggle_frames = toggle_frames[
+            alignment.edge_rising[frame_edge[a + toggle_frames]]
+        ]
+        toggle_latency = (
+            alignment.edge_times[frame_edge[a + toggle_frames]]
+            - vsyncs[a + toggle_frames]
+        )
+        drifted = get_diode_drift_frames(toggle_frames, toggle_latency, z - a)
+        steps = np.diff(np.r_[0, (~drifted).astype(np.int8), 0])
+        healthy_runs.extend(
+            (a + int(a2), a + int(z2))
+            for a2, z2 in zip(
+                np.flatnonzero(steps == 1), np.flatnonzero(steps == -1), strict=True
+            )
+            if z2 - a2 >= PARTIAL_DIODE_MIN_RUN_FRAMES
+        )
+    if not healthy_runs:
+        return fail(
+            "the diode's rising-toggle latency drifts more than "
+            f"{PARTIAL_DIODE_MAX_DRIFT_SEC * 1e3:.0f} ms from its baseline in every covered "
+            f"stretch, leaving no {PARTIAL_DIODE_MIN_RUN_FRAMES} or more consecutive frames"
+        )
+    trimmed_mask = covered.copy()
+    covered = np.zeros(n, bool)
+    for a, z in healthy_runs:
+        covered[a:z] = True
+    trimmed_mask &= ~covered
+    steps = np.diff(np.r_[0, trimmed_mask.astype(np.int8), 0])
+    trimmed = list(
+        zip(
+            np.flatnonzero(steps == 1).tolist(),
+            np.flatnonzero(steps == -1).tolist(),
+            strict=True,
+        )
+    )
+    runs = healthy_runs
+
+    # 5. each covered stretch as a block of its own, with the patch's cleaning
     removable = np.zeros(len(alignment.edge_times), bool)
     removable[alignment.removable] = True
     times = np.full(n, np.nan)
@@ -1523,7 +1704,7 @@ def _estimate_partial_photodiode_block(
     ) is not None:
         return fail(f"covered frames together: {problem}")
 
-    # 5. vsync + the block's measured latency elsewhere
+    # 6. vsync + the block's measured latency elsewhere
     measured = covered.copy()
     measured[np.concatenate(early + invented)] = False
     latency = float(np.median(times[measured] - vsyncs[measured]))
@@ -1534,12 +1715,30 @@ def _estimate_partial_photodiode_block(
             "vsync + the measured latency for the frames without photodiode coverage is out "
             "of order with the photodiode times"
         )
+    steps = np.diff(np.r_[0, (~covered).astype(np.int8), 0])
+    uncovered_stretches = list(
+        zip(
+            np.flatnonzero(steps == 1).tolist(),
+            np.flatnonzero(steps == -1).tolist(),
+            strict=True,
+        )
+    )
     notes = (
         f"{len(uncovered)} frame(s) without photodiode coverage (frames "
         + ", ".join(f"{a}-{z - 1}" for a, z in uncovered_stretches)
         + ") given vsync + the block's measured latency, "
         f"{(latency + MONITOR_CENTER_REFRESH_TIME) * 1e3:.1f} ms (frame_source 2); photodiode "
-        "for frames " + ", ".join(f"{a}-{z - 1}" for a, z in runs)
+        "for frames "
+        + ", ".join(f"{a}-{z - 1}" for a, z in runs)
+        + (
+            "; of the frames with diode toggles, "
+            + ", ".join(f"{a}-{z - 1}" for a, z in trimmed)
+            + " not used: the rising-toggle latency drifts more than "
+            f"{PARTIAL_DIODE_MAX_DRIFT_SEC * 1e3:.0f} ms from its baseline"
+            if trimmed
+            else ""
+        )
+        + f"; vsyncs: {vsync_summary}"
     )
     return _BlockEstimate(
         times,
